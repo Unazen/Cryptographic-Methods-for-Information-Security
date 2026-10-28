@@ -1,44 +1,74 @@
+
 #ifndef SHA256_HPP
 #define SHA256_HPP
 
 #include <cstddef>
 #include <cstdint>
-#include <vector>
-#include <string>
 
 class SHA256
 {
 public:
-    static constexpr size_t BLOCK_SIZE = 64; // 512 бит
-    static constexpr size_t HASH_SIZE = 32;  // 256 бит
+    static constexpr std::size_t BLOCK_SIZE = 64;
+    static constexpr std::size_t HASH_SIZE = 32;
 
     SHA256();
-    ~SHA256();
 
-    void init();                                  // инициализация
-    void update(const uint8_t *data, size_t len); // добавление данных
-    void final(uint8_t out[HASH_SIZE]);           // завершение, получение хеша
+    void sha256_init();
+    void sha256_update(const std::uint8_t* data, std::size_t len);
+    void sha256_final(std::uint8_t out[HASH_SIZE]);
 
-    // Однократное вычисление хеша (комбинированный метод)
-    static void compute(const uint8_t *data, size_t len, uint8_t out[HASH_SIZE]);
+    static void sha256_compute(
+        const std::uint8_t* data,
+        std::size_t len,
+        std::uint8_t out[HASH_SIZE]
+    );
 
-    static int hmac(const uint8_t *key, size_t key_len,
-                    const uint8_t *data, size_t data_len,
-                    uint8_t out[HASH_SIZE]);
-
-    static int hashToHex(const uint8_t hash[HASH_SIZE],
-                         char *out_hex, size_t out_hex_len);
-
-    static bool libraryReady(); // всегда true, если библиотека готова
+    static int sha256_hmac(
+        const std::uint8_t* key,
+        std::size_t key_len,
+        const std::uint8_t* data,
+        std::size_t data_len,
+        std::uint8_t out[HASH_SIZE]
+    );
 
 private:
-    uint32_t state_[8]{};
-    uint64_t bitlen_{0};
-    uint8_t buffer_[BLOCK_SIZE]{};
-    size_t buflen_{0};
+    static constexpr std::size_t STATE_WORDS = 8;
+    static constexpr std::size_t WORD_SIZE = 4;
+    static constexpr std::size_t LENGTH_FIELD_SIZE = 8;
+    static constexpr std::size_t PADDING_THRESHOLD = 56;
+    static constexpr std::size_t ROUND_COUNT = 64;
+    static constexpr std::size_t MESSAGE_WORDS = 16;
+    static constexpr std::size_t SCHEDULE_WORDS = 64;
+    static constexpr std::size_t HMAC_BLOCK_SIZE = 64;
 
-    void compress(const uint8_t block[BLOCK_SIZE]);
-    void padAndFinalize(uint8_t out[HASH_SIZE]);
+    std::uint32_t state_[STATE_WORDS]{};
+    std::uint64_t bitlen_{0};
+    std::uint8_t buffer_[BLOCK_SIZE]{};
+    std::size_t buflen_{0};
+
+    void compress(const std::uint8_t block[BLOCK_SIZE]);
+
+    static std::uint32_t rotateRight(
+        std::uint32_t value,
+        unsigned int shift
+    );
+
+    static std::uint32_t choose(
+        std::uint32_t x,
+        std::uint32_t y,
+        std::uint32_t z
+    );
+
+    static std::uint32_t majority(
+        std::uint32_t x,
+        std::uint32_t y,
+        std::uint32_t z
+    );
+
+    static std::uint32_t bigSigma0(std::uint32_t x);
+    static std::uint32_t bigSigma1(std::uint32_t x);
+    static std::uint32_t smallSigma0(std::uint32_t x);
+    static std::uint32_t smallSigma1(std::uint32_t x);
 };
 
-#endif // SHA256_HPP
+#endif
