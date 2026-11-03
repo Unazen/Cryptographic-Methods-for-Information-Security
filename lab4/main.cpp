@@ -148,7 +148,7 @@ namespace
 
 		std::array<std::uint8_t, SHA256::HASH_SIZE> hash{};
 
-		SHA256::sha256_compute(
+		SHA256::compute(
 			reinterpret_cast<const std::uint8_t *>(message.data()),
 			message.size(),
 			hash.data());
@@ -179,7 +179,7 @@ namespace
 
 		std::array<std::uint8_t, SHA256::HASH_SIZE> hash{};
 
-		SHA256::sha256_compute(
+		SHA256::compute(
 			data.data(),
 			data.size(),
 			hash.data());
@@ -201,7 +201,7 @@ namespace
 
 		std::array<std::uint8_t, SHA256::HASH_SIZE> hash{};
 
-		const int status = SHA256::sha256_hmac(
+		const int status = SHA256::hmac(
 			reinterpret_cast<const std::uint8_t *>(key.data()),
 			key.size(),
 			reinterpret_cast<const std::uint8_t *>(message.data()),
