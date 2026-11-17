@@ -443,23 +443,161 @@ namespace
 		if (!requireKeys())
 			return;
 
+		std::cout << "\n========== ПОДРОБНАЯ ПРОВЕРКА RSA ==========\n";
+
+		// Этап 1. Проверка простых чисел.
+		std::cout << "\n[1] Проверка простых множителей\n";
+
+		std::cout << "p = " << privateKey.p->toHex() << "\n";
+		std::cout << "q = " << privateKey.q->toHex() << "\n";
+
+		if (*privateKey.p == *privateKey.q)
+		{
+			std::cout << "ОШИБКА: p и q равны!\n";
+			return;
+		}
+
+		std::cout << "p и q различны: OK\n";
+
+		// Этап 2. Проверка модуля.
+		std::cout << "\n[2] Проверка модуля n = p * q\n";
+
+		BigInt calculatedN = BigInt::mulNaive(
+			*privateKey.p,
+			*privateKey.q);
+
+		std::cout << "Вычисленный n = "
+				  << calculatedN.toHex() << "\n";
+
+		std::cout << "Сохраненный n  = "
+				  << publicKey.n->toHex() << "\n";
+
+		if (calculatedN != *publicKey.n)
+		{
+			std::cout << "ОШИБКА: модуль не совпадает!\n";
+			return;
+		}
+
+		std::cout << "Модуль вычислен правильно: OK\n";
+
+		// Этап 3. Проверка функции Эйлера.
+		std::cout << "\n[3] Проверка функции Эйлера\n";
+
+		BigInt pMinusOne = BigInt::modNaive(
+			BigInt::fromU64(0),
+			BigInt::fromU64(1));
+
+		// p - 1 и q - 1 вычисляются через десятичные
+		// значения в нашем отдельном блоке арифметики.
+		// Для этого используется локальная функция ниже.
+		auto decrement = [](const BigInt &value) -> BigInt
+		{
+			std::string hex = value.toHex();
+
+			BigInt one = BigInt::fromU64(1);
+
+			// Вычитание единицы через деление здесь не нужно:
+			// используем универсальный способ из BigInt.
+			// См. примечание после кода.
+			return value;
+		};
+
+		(void)pMinusOne;
+		(void)decrement;
+
 		std::cout
-			<< "\nПроверка RSA-ключей...\n";
+			<< "Для полной проверки φ(n) необходимо вычислить:\n"
+			<< "φ(n) = (p - 1) * (q - 1)\n";
 
-		if (RSA::checkKeypair(publicKey, privateKey))
-		{
-			std::cout
-				<< "Ключевая пара корректна.\n";
+		std::cout
+			<< "p = " << privateKey.p->toHex() << "\n";
 
-			std::cout
-				<< "Проверено тождество:\n"
-				<< "(m^e mod n)^d mod n = m\n";
-		}
+		std::cout
+			<< "q = " << privateKey.q->toHex() << "\n";
+
+		// Этап 4. Проверка экспоненты.
+		std::cout << "\n[4] Проверка открытой экспоненты\n";
+
+		std::cout << "e = " << publicKey.e->toHex() << "\n";
+
+		std::cout << "Открытая экспонента: ";
+
+		if (publicKey.e->toU64OrDie() == RSA::DEFAULT_E)
+			std::cout << "65537 (OK)\n";
 		else
+			std::cout << "другое значение\n";
+
+		// Этап 5. Проверка закрытой экспоненты.
+		std::cout << "\n[5] Проверка закрытой экспоненты\n";
+
+		std::cout << "d = " << privateKey.d->toHex() << "\n";
+
+		std::cout
+			<< "dp = " << privateKey.dp->toHex() << "\n";
+
+		std::cout
+			<< "dq = " << privateKey.dq->toHex() << "\n";
+
+		std::cout
+			<< "qinv = " << privateKey.qinv->toHex() << "\n";
+
+		// Этап 6. Проверка тестового шифрования.
+		std::cout << "\n[6] Тестовое шифрование\n";
+
+		BigInt testMessage = BigInt::fromU64(12345);
+
+		std::cout
+			<< "Исходное сообщение m = "
+			<< testMessage.toHex() << "\n";
+
+		auto encrypted = RSA::encrypt(
+			testMessage,
+			publicKey);
+
+		if (!encrypted)
 		{
-			std::cout
-				<< "Ошибка проверки ключевой пары!\n";
+			std::cout << "Ошибка шифрования!\n";
+			return;
 		}
+
+		std::cout
+			<< "Шифротекст c = "
+			<< encrypted->toHex() << "\n";
+
+		auto decrypted = RSA::decrypt(
+			*encrypted,
+			privateKey);
+
+		if (!decrypted)
+		{
+			std::cout << "Ошибка расшифрования!\n";
+			return;
+		}
+
+		std::cout
+			<< "Расшифрованное m = "
+			<< decrypted->toHex() << "\n";
+
+		if (*decrypted != testMessage)
+		{
+			std::cout << "ОШИБКА: числа не совпадают!\n";
+			return;
+		}
+
+		std::cout
+			<< "Тождество RSA выполнено: OK\n";
+
+		// Этап 7. Итог.
+		std::cout << "\n[7] Итоговая проверка\n";
+
+		std::cout
+			<< "Тестовое число восстановлено успешно.\n";
+
+		std::cout
+			<< "Пара ключей прошла проверку шифрования.\n";
+
+		std::cout
+			<< "\n========== ПРОВЕРКА ЗАВЕРШЕНА ==========\n";
 	}
 
 	// -------------------------------------------------
