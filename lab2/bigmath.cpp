@@ -600,7 +600,6 @@ BigInt BigInt::modExp(
 MontgomeryCtx::MontgomeryCtx(const BigInt &mod)
 	: mod_(new BigInt(mod)),
 	  R_(nullptr),
-	  R_inv_(nullptr),
 	  nprime_(0),
 	  n_words_(0)
 {
@@ -621,15 +620,6 @@ MontgomeryCtx::MontgomeryCtx(const BigInt &mod)
 	rHex.append(n_words_ * 8, '0');
 
 	R_.reset(new BigInt(rHex));
-
-	BigInt inv2 = makeBigInt(
-		divideSmall(addSmall(modulus, 1), 2, nullptr));
-
-	BigInt exponent = BigInt::fromU64(
-		static_cast<uint64_t>(32 * n_words_));
-
-	R_inv_.reset(new BigInt(
-		BigInt::modExp(inv2, exponent, *mod_)));
 }
 
 MontgomeryCtx::~MontgomeryCtx() = default;

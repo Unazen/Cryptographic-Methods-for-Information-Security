@@ -8,3 +8,4 @@ lab2: main.cpp bigmath.cpp bigmath.hpp
 
 clean:
 	rm -f lab2
+2

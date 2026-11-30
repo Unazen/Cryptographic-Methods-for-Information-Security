@@ -191,6 +191,7 @@ namespace
 		BigInt d = makeNumber(dHex);
 		BigInt nMinusOne = makeNumber(subtractSmall(nh, 1));
 		BigInt nMinusTwo = makeNumber(subtractSmall(nh, 2));
+		MontgomeryCtx montgomery(n);
 
 		for (int i = 0; i < rounds; ++i)
 		{
@@ -205,7 +206,7 @@ namespace
 
 			a = makeNumber(addSmall(a.toHex(), 2));
 
-			BigInt x = BigInt::modExp(a, d, n);
+			BigInt x = montgomery.exp(a, d);
 
 			if (x == BigInt::fromU64(1) ||
 				x == nMinusOne)
@@ -304,6 +305,7 @@ namespace
 
 		BigInt pMinusTwo = makeNumber(
 			subtractSmall(p.toHex(), 2));
+		MontgomeryCtx montgomery(p);
 
 		while (true)
 		{
@@ -318,7 +320,7 @@ namespace
 				BigInt::mulNaive(h, h), p);
 
 			if (g != BigInt::fromU64(1) &&
-				BigInt::modExp(g, q, p) ==
+				montgomery.exp(g, q) ==
 					BigInt::fromU64(1))
 				return g;
 		}
@@ -575,8 +577,8 @@ DiffieHellman::PublicKey::compute(
 		throw std::invalid_argument("Invalid DH data");
 
 	// Y = g^x mod p
-	BigInt result = BigInt::modExp(
-		*params.g, *priv.x, *params.p);
+	BigInt result = MontgomeryCtx(*params.p).exp(
+		*params.g, *priv.x);
 
 	return std::make_shared<PublicKey>(
 		std::make_shared<BigInt>(result));
@@ -613,16 +615,16 @@ DiffieHellman::computeSharedSecret(
 	BigInt q = makeNumber(
 		shiftRight(pMinusOne.toHex()));
 
-	if (BigInt::modExp(
-			*other_pub.Y, q, *params.p) != one)
+	if (MontgomeryCtx(*params.p).exp(
+			*other_pub.Y, q) != one)
 	{
 		throw std::invalid_argument(
 			"Public key does not belong to subgroup");
 	}
 
 	// s = Y_other^x mod p
-	BigInt secret = BigInt::modExp(
-		*other_pub.Y, *priv.x, *params.p);
+	BigInt secret = MontgomeryCtx(*params.p).exp(
+		*other_pub.Y, *priv.x);
 
 	return std::make_shared<BigInt>(secret);
 }

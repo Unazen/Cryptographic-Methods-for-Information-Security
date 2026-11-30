@@ -57,7 +57,6 @@ public:
 private:
 	std::unique_ptr<BigInt> mod_;	// N
 	std::unique_ptr<BigInt> R_;		// R
-	std::unique_ptr<BigInt> R_inv_; // R^{-1} mod N
 	uint32_t nprime_;				// -N^{-1} mod base
 	size_t n_words_;
 };

@@ -4,6 +4,7 @@
 #include <random>
 #include <stdexcept>
 #include <algorithm>
+#include <limits>
 
 Participant::Participant(const std::string& name)
     : name_(name)
@@ -109,8 +110,19 @@ std::vector<uint8_t> Participant::encryptMessage(
         throw std::runtime_error("MAC calculation failed");
     }
 
-    std::vector<uint8_t> payload(
-        data, data + length);
+    std::vector<uint8_t> payload;
+    payload.reserve(sizeof(uint64_t) + length + BeltCipher::MAC_SIZE);
+
+    const uint64_t encodedLength =
+        static_cast<uint64_t>(length);
+
+    for (int shift = 56; shift >= 0; shift -= 8)
+    {
+        payload.push_back(
+            static_cast<uint8_t>(encodedLength >> shift));
+    }
+
+    payload.insert(payload.end(), data, data + length);
 
     payload.insert(
         payload.end(), mac,
@@ -181,17 +193,38 @@ std::string Participant::decryptMessage(
         throw std::runtime_error("BELT decryption failed");
     }
 
-    if (decrypted.size() < BeltCipher::MAC_SIZE)
+    constexpr size_t lengthHeaderSize = sizeof(uint64_t);
+    constexpr size_t overhead =
+        lengthHeaderSize + BeltCipher::MAC_SIZE;
+
+    if (decrypted.size() < overhead)
         throw std::runtime_error("Invalid decrypted message");
 
-    size_t messageLength =
-        decrypted.size() - BeltCipher::MAC_SIZE;
+    uint64_t encodedLength = 0;
+
+    for (size_t i = 0; i < lengthHeaderSize; ++i)
+    {
+        encodedLength =
+            (encodedLength << 8) | decrypted[i];
+    }
+
+    if (encodedLength > std::numeric_limits<size_t>::max())
+        throw std::runtime_error("Invalid decrypted message length");
+
+    const size_t messageLength =
+        static_cast<size_t>(encodedLength);
+
+    if (messageLength > decrypted.size() - overhead ||
+        decrypted.size() != messageLength + overhead)
+    {
+        throw std::runtime_error("Invalid decrypted message length");
+    }
 
     // Получаем переданный MAC.
     uint8_t receivedMAC[BeltCipher::MAC_SIZE];
 
     std::copy(
-        decrypted.begin() + messageLength,
+        decrypted.begin() + lengthHeaderSize + messageLength,
         decrypted.end(),
         receivedMAC);
 
@@ -199,7 +232,7 @@ std::string Participant::decryptMessage(
     uint8_t calculatedMAC[BeltCipher::MAC_SIZE]{};
 
     if (cipher_->computeMAC(
-            decrypted.data(),
+            decrypted.data() + lengthHeaderSize,
             messageLength,
             calculatedMAC) != 0)
     {
@@ -217,6 +250,6 @@ std::string Participant::decryptMessage(
             "Message authentication failed");
 
     return std::string(
-        decrypted.begin(),
-        decrypted.begin() + messageLength);
+        decrypted.begin() + lengthHeaderSize,
+        decrypted.begin() + lengthHeaderSize + messageLength);
 }
