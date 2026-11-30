@@ -1,974 +1,295 @@
 #include "bign.hpp"
+#include "bign_utils.hpp"
 #include "belt_hash.hpp"
+#include "belt.hpp"
+#include "elliptic_curve.hpp"
 
 #include <algorithm>
 #include <array>
+#include <cstring>
+#include <fstream>
 #include <random>
 #include <stdexcept>
 #include <string>
 #include <vector>
-#include <cstring>
 
 namespace
 {
-
-// ======================================================
-// 1. Работа с большими числами
-// ======================================================
-
-class Number
-{
-public:
-    std::vector<uint32_t> v;
-
-    Number() : v(1, 0) {}
-
-    explicit Number(uint64_t n)
+    // 2^128 в шестнадцатеричной записи
+    BigInt twoPow128()
     {
-        v.push_back(static_cast<uint32_t>(n));
-        v.push_back(static_cast<uint32_t>(n >> 32));
-        normalize();
+        return BigInt("100000000000000000000000000000000");
     }
 
-    explicit Number(const BigInt& n)
+    // Вычисление belt-hash(OID(belt-hash) || <R.x>_256 || H) согласно СТБ 34.101.45
+    std::vector<uint8_t> computeBignChallengeHash(
+        const ECPoint& point,
+        const std::vector<uint8_t>& messageHash)
     {
-        std::string h = n.toHex();
+        const std::vector<uint8_t> rxBytes =
+            BigIntCodec::toBytesLE(point.x, BignUtils::SCALAR_BYTES);
 
-        if (h.empty())
-            h = "0";
-
-        if (h.size() > 1 && h[0] == '0')
-            h.erase(0, 1);
-
-        v.assign(1, 0);
-
-        for (char c : h)
-        {
-            unsigned digit;
-
-            if (c >= '0' && c <= '9')
-                digit = c - '0';
-            else if (c >= 'a' && c <= 'f')
-                digit = c - 'a' + 10;
-            else if (c >= 'A' && c <= 'F')
-                digit = c - 'A' + 10;
-            else
-                throw std::invalid_argument("Invalid BigInt");
-
-            mulSmall(16);
-            addSmall(digit);
-        }
-
-        normalize();
+        BeltHash hasher;
+        hasher.update(BeltHash::OID_DER.data(), BeltHash::OID_DER.size());
+        hasher.update(rxBytes);
+        hasher.update(messageHash);
+        return hasher.finalize();
     }
 
-    void normalize()
+    bool signCore(
+        const CurveParams& curve,
+        const PrivateKey& sk,
+        const uint8_t* message,
+        size_t message_len,
+        const BigInt* explicitK,
+        Signature& sig,
+        BignSignTrace* trace)
     {
-        while (v.size() > 1 && v.back() == 0)
-            v.pop_back();
-    }
-
-    bool zero() const
-    {
-        return v.size() == 1 && v[0] == 0;
-    }
-
-    int compare(const Number& b) const
-    {
-        if (v.size() != b.v.size())
-            return v.size() < b.v.size() ? -1 : 1;
-
-        for (size_t i = v.size(); i-- > 0;)
-        {
-            if (v[i] != b.v[i])
-                return v[i] < b.v[i] ? -1 : 1;
-        }
-
-        return 0;
-    }
-
-    void addSmall(uint32_t x)
-    {
-        uint64_t carry = x;
-
-        for (size_t i = 0; carry && i < v.size(); ++i)
-        {
-            uint64_t t = uint64_t(v[i]) + carry;
-
-            v[i] = uint32_t(t);
-            carry = t >> 32;
-        }
-
-        if (carry)
-            v.push_back(uint32_t(carry));
-    }
-
-    void mulSmall(uint32_t x)
-    {
-        uint64_t carry = 0;
-
-        for (auto& word : v)
-        {
-            uint64_t t = uint64_t(word) * x + carry;
-
-            word = uint32_t(t);
-            carry = t >> 32;
-        }
-
-        if (carry)
-            v.push_back(uint32_t(carry));
-    }
-
-    static Number add(const Number& a, const Number& b)
-    {
-        Number r;
-
-        r.v.assign(
-            std::max(a.v.size(), b.v.size()) + 1,
-            0
-        );
-
-        uint64_t carry = 0;
-
-        for (size_t i = 0; i + 1 < r.v.size(); ++i)
-        {
-            uint64_t x = carry;
-
-            if (i < a.v.size())
-                x += a.v[i];
-
-            if (i < b.v.size())
-                x += b.v[i];
-
-            r.v[i] = uint32_t(x);
-            carry = x >> 32;
-        }
-
-        r.v.back() = uint32_t(carry);
-
-        r.normalize();
-
-        return r;
-    }
-
-    // Вычитание: a >= b.
-    static Number sub(const Number& a, const Number& b)
-    {
-        if (a.compare(b) < 0)
-            throw std::invalid_argument("Negative result");
-
-        Number r;
-        r.v.assign(a.v.size(), 0);
-
-        uint64_t borrow = 0;
-
-        for (size_t i = 0; i < a.v.size(); ++i)
-        {
-            uint64_t av = a.v[i];
-            uint64_t bv = borrow;
-
-            if (i < b.v.size())
-                bv += b.v[i];
-
-            r.v[i] = uint32_t(av - bv);
-
-            borrow = av < bv ? 1 : 0;
-        }
-
-        r.normalize();
-
-        return r;
-    }
-
-    static Number mul(const Number& a, const Number& b)
-    {
-        Number r;
-
-        r.v.assign(a.v.size() + b.v.size(), 0);
-
-        for (size_t i = 0; i < a.v.size(); ++i)
-        {
-            uint64_t carry = 0;
-
-            for (size_t j = 0; j < b.v.size(); ++j)
-            {
-                uint64_t t =
-                    uint64_t(a.v[i]) * b.v[j]
-                    + r.v[i + j]
-                    + carry;
-
-                r.v[i + j] = uint32_t(t);
-                carry = t >> 32;
-            }
-
-            size_t pos = i + b.v.size();
-
-            while (carry)
-            {
-                if (pos == r.v.size())
-                    r.v.push_back(0);
-
-                uint64_t t =
-                    uint64_t(r.v[pos]) + carry;
-
-                r.v[pos] = uint32_t(t);
-                carry = t >> 32;
-
-                ++pos;
-            }
-        }
-
-        r.normalize();
-
-        return r;
-    }
-
-    bool bit(size_t index) const
-    {
-        size_t word = index / 32;
-
-        if (word >= v.size())
+        if (message_len > 0 && !message)
             return false;
 
-        return (v[word] >> (index % 32)) & 1;
-    }
+        EllipticCurve ec(curve);
+        if (!ec.isValidCurve())
+            return false;
 
-    size_t bits() const
-    {
-        if (zero())
-            return 0;
+        if (BigIntCodec::isZero(sk.x) || sk.x.cmp(curve.q) >= 0)
+            return false;
 
-        uint32_t x = v.back();
+        // Шаг 1: H = belt-hash(m)
+        const std::vector<uint8_t> msgHash = BeltHash::hash(message, message_len);
 
-        size_t count = 32 * (v.size() - 1);
+        // Шаг 2: получение одноразового ключа k из {1, ..., q - 1}
+        BigInt k;
+        std::vector<uint8_t> theta;
 
-        while (x)
+        if (explicitK != nullptr)
         {
-            ++count;
-            x >>= 1;
+            if (BigIntCodec::isZero(*explicitK) || explicitK->cmp(curve.q) >= 0)
+                return false;
+            k = *explicitK;
+        }
+        else
+        {
+            // Hedged bign-genk: свежая энтропия t (32 байта) + d + H
+            const std::vector<uint8_t> entropy = BignUtils::randomBytes(BignUtils::SCALAR_BYTES);
+            k = BignUtils::generateEphemeralK(curve, sk, msgHash, entropy, &theta);
         }
 
-        return count;
-    }
+        // Шаг 3: R = k * G
+        const ECPoint R = ec.multiply(curve.G, k);
+        if (R.infinite)
+            return false;
 
-    void shiftLeftOne()
-    {
-        uint64_t carry = 0;
+        // Шаг 4: S0 = <belt-hash(OID(h) || <R.x>_256 || H)>_128
+        const std::vector<uint8_t> fullHash = computeBignChallengeHash(R, msgHash);
+        const BigInt s0 = BigIntCodec::fromBytesLE(
+            fullHash.data(), BignUtils::HASH_PART_BYTES);
 
-        for (auto& word : v)
+        // Шаг 5: S1 = (k - H - (S0 + 2^128) * d) mod q
+        const PrimeField& fq = ec.fieldQ();
+        const BigInt hInt = BigIntCodec::fromBytesLE(msgHash);
+        const BigInt s0Shifted = fq.add(s0, twoPow128());
+        const BigInt prod = fq.mul(s0Shifted, sk.x);
+        const BigInt s1 = fq.sub(fq.sub(k, hInt), prod);
+
+        sig.r = s0;
+        sig.s = s1;
+
+        if (trace != nullptr)
         {
-            uint64_t t = (uint64_t(word) << 1) | carry;
-
-            word = uint32_t(t);
-            carry = t >> 32;
+            trace->messageHash = msgHash;
+            trace->theta = theta;
+            trace->ephemeralK = k;
+            trace->pointR = R;
+            trace->challengeHash = fullHash;
+            trace->signatureBytes = sig.to_bytes();
         }
 
-        if (carry)
-            v.push_back(uint32_t(carry));
-    }
-
-    void setBit(size_t index)
-    {
-        size_t word = index / 32;
-
-        while (v.size() <= word)
-            v.push_back(0);
-
-        v[word] |= uint32_t(1) << (index % 32);
-    }
-
-    static Number mod(const Number& a, const Number& m)
-    {
-        if (m.zero())
-            throw std::invalid_argument("Division by zero");
-
-        Number r;
-
-        for (size_t i = a.bits(); i-- > 0;)
-        {
-            r.shiftLeftOne();
-
-            if (a.bit(i))
-                r.addSmall(1);
-
-            if (r.compare(m) >= 0)
-                r = sub(r, m);
-        }
-
-        return r;
-    }
-
-    static Number powMod(
-        Number base,
-        Number exp,
-        const Number& mod)
-    {
-        Number result(1);
-
-        base = Number::mod(base, mod);
-
-        while (!exp.zero())
-        {
-            if (exp.bit(0))
-                result = Number::mod(
-                    mul(result, base), mod
-                );
-
-            exp = div2(exp);
-
-            base = Number::mod(
-                mul(base, base), mod
-            );
-        }
-
-        return result;
-    }
-
-    static Number div2(Number n)
-    {
-        uint32_t carry = 0;
-
-        for (size_t i = n.v.size(); i-- > 0;)
-        {
-            uint32_t next = n.v[i] & 1;
-
-            n.v[i] = (n.v[i] >> 1) | (carry << 31);
-
-            carry = next;
-        }
-
-        n.normalize();
-
-        return n;
-    }
-
-    std::string hex() const
-    {
-        static const char digits[] = "0123456789ABCDEF";
-
-        Number n = *this;
-
-        if (n.zero())
-            return "0";
-
-        std::string result;
-
-        while (!n.zero())
-        {
-            uint32_t rem = 0;
-
-            for (size_t i = n.v.size(); i-- > 0;)
-            {
-                uint64_t t =
-                    (uint64_t(rem) << 32) | n.v[i];
-
-                n.v[i] = uint32_t(t / 16);
-                rem = uint32_t(t % 16);
-            }
-
-            result.push_back(digits[rem]);
-
-            n.normalize();
-        }
-
-        std::reverse(result.begin(), result.end());
-
-        return result;
-    }
-
-    BigInt toBigInt() const
-    {
-        return BigInt(hex());
-    }
-
-    static Number fromBytes(const uint8_t* data, size_t len)
-    {
-        Number r;
-
-        for (size_t i = 0; i < len; ++i)
-        {
-            r.mulSmall(256);
-            r.addSmall(data[i]);
-        }
-
-        return r;
-    }
-
-    std::vector<uint8_t> toBytes(size_t len) const
-    {
-        std::vector<uint8_t> result(len, 0);
-
-        Number n = *this;
-
-        for (size_t i = 0; i < len; ++i)
-        {
-            uint32_t rem = 0;
-
-            for (size_t j = n.v.size(); j-- > 0;)
-            {
-                uint64_t t =
-                    (uint64_t(rem) << 32) | n.v[j];
-
-                n.v[j] = uint32_t(t / 256);
-                rem = uint32_t(t % 256);
-            }
-
-            result[len - 1 - i] = uint8_t(rem);
-
-            n.normalize();
-        }
-
-        if (!n.zero())
-            throw std::overflow_error("Number too large");
-
-        return result;
-    }
-};
-
-// ======================================================
-// 2. Модульная арифметика
-// ======================================================
-
-Number addMod(
-    const Number& a,
-    const Number& b,
-    const Number& m)
-{
-    return Number::mod(Number::add(a, b), m);
-}
-
-Number subMod(
-    const Number& a,
-    const Number& b,
-    const Number& m)
-{
-    Number x = Number::mod(a, m);
-    Number y = Number::mod(b, m);
-
-    if (x.compare(y) >= 0)
-        return Number::sub(x, y);
-
-    return Number::sub(m, Number::sub(y, x));
-}
-
-Number mulMod(
-    const Number& a,
-    const Number& b,
-    const Number& m)
-{
-    return Number::mod(Number::mul(a, b), m);
-}
-
-// Обратный элемент для простого модуля.
-// По малой теореме Ферма: a^(-1) = a^(p-2) mod p.
-Number inverseMod(
-    const Number& a,
-    const Number& p)
-{
-    if (a.zero())
-        throw std::invalid_argument("Inverse of zero");
-
-    Number exponent = Number::sub(p, Number(2));
-
-    return Number::powMod(a, exponent, p);
-}
-
-// ======================================================
-// 3. Эллиптическая кривая
-// ======================================================
-
-struct Point
-{
-    Number x;
-    Number y;
-    bool infinity = true;
-};
-
-Point fromECPoint(const ECPoint& p)
-{
-    Point result;
-
-    result.infinity = p.infinite;
-
-    if (!p.infinite)
-    {
-        result.x = Number(p.x);
-        result.y = Number(p.y);
-    }
-
-    return result;
-}
-
-ECPoint toECPoint(const Point& p)
-{
-    ECPoint result;
-
-    result.infinite = p.infinity;
-
-    if (!p.infinity)
-    {
-        result.x = p.x.toBigInt();
-        result.y = p.y.toBigInt();
-    }
-
-    return result;
-}
-
-Point pointAdd(
-    const Point& P,
-    const Point& Q,
-    const CurveParams& curve)
-{
-    if (P.infinity)
-        return Q;
-
-    if (Q.infinity)
-        return P;
-
-    Number p(curve.p);
-    Number a(curve.a);
-
-    Number lambda;
-
-    if (P.x.compare(Q.x) == 0)
-    {
-        if (P.y.compare(Q.y) != 0 || P.y.zero())
-            return Point();
-
-        Number numerator = addMod(
-            mulMod(Number(3), mulMod(P.x, P.x, p), p),
-            a,
-            p
-        );
-
-        Number denominator = mulMod(
-            Number(2), P.y, p
-        );
-
-        lambda = mulMod(
-            numerator,
-            inverseMod(denominator, p),
-            p
-        );
-    }
-    else
-    {
-        Number numerator = subMod(Q.y, P.y, p);
-
-        Number denominator = subMod(Q.x, P.x, p);
-
-        lambda = mulMod(
-            numerator,
-            inverseMod(denominator, p),
-            p
-        );
-    }
-
-    Number x3 = subMod(
-        subMod(
-            mulMod(lambda, lambda, p),
-            P.x,
-            p
-        ),
-        Q.x,
-        p
-    );
-
-    Number y3 = subMod(
-        mulMod(
-            lambda,
-            subMod(P.x, x3, p),
-            p
-        ),
-        P.y,
-        p
-    );
-
-    Point result;
-
-    result.infinity = false;
-    result.x = x3;
-    result.y = y3;
-
-    return result;
-}
-
-Point pointNeg(
-    const Point& P,
-    const CurveParams& curve)
-{
-    if (P.infinity)
-        return P;
-
-    Point result = P;
-
-    result.y = subMod(
-        Number(curve.p),
-        P.y,
-        Number(curve.p)
-    );
-
-    return result;
-}
-
-Point pointMul(
-    const Point& P,
-    Number k,
-    const CurveParams& curve)
-{
-    Point result;
-
-    Point current = P;
-
-    while (!k.zero())
-    {
-        if (k.bit(0))
-            result = pointAdd(result, current, curve);
-
-        current = pointAdd(current, current, curve);
-
-        k = Number::div2(k);
-    }
-
-    return result;
-}
-
-bool isOnCurve(
-    const Point& P,
-    const CurveParams& curve)
-{
-    if (P.infinity)
         return true;
+    }
 
-    Number p(curve.p);
-    Number a(curve.a);
-    Number b(curve.b);
-
-    Number left = mulMod(P.y, P.y, p);
-
-    Number right = addMod(
-        addMod(
-            mulMod(
-                mulMod(P.x, P.x, p),
-                P.x,
-                p
-            ),
-            mulMod(a, P.x, p),
-            p
-        ),
-        b,
-        p
-    );
-
-    return left.compare(right) == 0;
-}
-
-// ======================================================
-// 4. Формирование хеша подписи
-// ======================================================
-
-std::vector<uint8_t> hashMessagePoint(
-    const uint8_t* message,
-    size_t length,
-    const Point& R,
-    const CurveParams& curve)
-{
-    Number p(curve.p);
-
-    size_t coordinateSize = (p.bits() + 7) / 8;
-
-    std::vector<uint8_t> input;
-
-    if (length > 0)
-        input.insert(input.end(), message, message + length);
-
-    auto x = R.x.toBytes(coordinateSize);
-    auto y = R.y.toBytes(coordinateSize);
-
-    input.insert(input.end(), x.begin(), x.end());
-    input.insert(input.end(), y.begin(), y.end());
-
-    return BeltHash::hash(input);
-}
-
-Number hashToNumber(
-    const std::vector<uint8_t>& hash,
-    const Number& q)
-{
-    Number value = Number::fromBytes(
-        hash.data(),
-        hash.size()
-    );
-
-    return Number::mod(value, q);
-}
-
-// ======================================================
-// 5. Генерация случайного скаляра
-// ======================================================
-
-Number randomScalar(const Number& q)
-{
-    static std::random_device rd;
-    static std::mt19937_64 generator(rd());
-
-    Number max = Number::sub(q, Number(1));
-
-    const size_t bytes = (max.bits() + 7) / 8;
-
-    while (true)
+    bool verifyCore(
+        const CurveParams& curve,
+        const PublicKey& pk,
+        const uint8_t* message,
+        size_t message_len,
+        const Signature& sig,
+        BignVerifyTrace* trace)
     {
-        std::vector<uint8_t> buffer(bytes);
-
-        for (size_t i = 0; i < bytes; i += 8)
+        if (trace != nullptr)
         {
-            uint64_t value = generator();
-
-            for (size_t j = 0; j < 8 && i + j < bytes; ++j)
-                buffer[i + j] = uint8_t(value >> (j * 8));
+            *trace = BignVerifyTrace{};
+            trace->valid = false;
         }
 
-        Number result = Number::fromBytes(
-            buffer.data(),
-            buffer.size()
-        );
+        if (message_len > 0 && !message)
+            return false;
 
-        result = Number::mod(result, max);
+        EllipticCurve ec(curve);
+        if (!ec.isValidCurve())
+            return false;
 
-        result = Number::add(result, Number(1));
+        // Шаг 1: проверка диапазонов компонентов подписи (0 <= S0 < 2^128, 0 <= S1 < q)
+        if (BigIntCodec::bitLength(sig.r) > BignUtils::SECURITY_LEVEL_BITS)
+            return false;
 
-        if (!result.zero() && result.compare(q) < 0)
-            return result;
+        if (sig.s.cmp(curve.q) >= 0)
+            return false;
+
+        // Шаг 2: проверка корректности открытого ключа (Q != O, Q на кривой, q*Q == O)
+        if (!ec.isValidPublicKey(pk.Y))
+            return false;
+
+        // Шаг 3: H = belt-hash(m)
+        const std::vector<uint8_t> msgHash = BeltHash::hash(message, message_len);
+
+        // Шаг 4: u1 = (S1 + H) mod q, u2 = (S0 + 2^128) mod q
+        const PrimeField& fq = ec.fieldQ();
+        const BigInt hInt = BigIntCodec::fromBytesLE(msgHash);
+        const BigInt u1 = fq.add(sig.s, hInt);
+        const BigInt u2 = fq.add(sig.r, twoPow128());
+
+        // Шаг 5: V = u1 * G + u2 * Q
+        const ECPoint V = ec.multiplyAndAdd(curve.G, u1, pk.Y, u2);
+        if (V.infinite)
+        {
+            if (trace != nullptr)
+            {
+                trace->messageHash = msgHash;
+                trace->u1 = u1;
+                trace->u2 = u2;
+                trace->pointV = V;
+                trace->valid = false;
+            }
+            return false;
+        }
+
+        // Шаг 6: t = <belt-hash(OID(h) || <V.x>_256 || H)>_128
+        const std::vector<uint8_t> fullHash = computeBignChallengeHash(V, msgHash);
+        const std::vector<uint8_t> computedT(
+            fullHash.begin(),
+            fullHash.begin() + static_cast<std::ptrdiff_t>(BignUtils::HASH_PART_BYTES));
+        const std::vector<uint8_t> expectedS0 =
+            BigIntCodec::toBytesLE(sig.r, BignUtils::HASH_PART_BYTES);
+
+        const bool isValid = (computedT == expectedS0);
+
+        if (trace != nullptr)
+        {
+            trace->messageHash = msgHash;
+            trace->u1 = u1;
+            trace->u2 = u2;
+            trace->pointV = V;
+            trace->computedT = computedT;
+            trace->expectedS0 = expectedS0;
+            trace->valid = isValid;
+        }
+
+        return isValid;
     }
-}
-
-// ======================================================
-// 6. Сериализация
-// ======================================================
-
-void appendLength(
-    std::vector<uint8_t>& out,
-    uint32_t length)
-{
-    for (int i = 0; i < 4; ++i)
-        out.push_back(uint8_t(length >> (8 * i)));
-}
-
-uint32_t readLength(
-    const uint8_t* in,
-    size_t len,
-    size_t& offset)
-{
-    if (offset + 4 > len)
-        throw std::invalid_argument("Invalid data");
-
-    uint32_t result = 0;
-
-    for (int i = 0; i < 4; ++i)
-        result |= uint32_t(in[offset++]) << (8 * i);
-
-    return result;
-}
-
-void appendNumber(
-    std::vector<uint8_t>& out,
-    const BigInt& value)
-{
-    std::string h = value.toHex();
-
-    if (h.size() % 2)
-        h = "0" + h;
-
-    std::vector<uint8_t> bytes;
-
-    for (size_t i = 0; i < h.size(); i += 2)
-    {
-        unsigned v = std::stoul(h.substr(i, 2), nullptr, 16);
-
-        bytes.push_back(uint8_t(v));
-    }
-
-    appendLength(out, uint32_t(bytes.size()));
-
-    out.insert(out.end(), bytes.begin(), bytes.end());
-}
-
-BigInt readNumber(
-    const uint8_t* in,
-    size_t len,
-    size_t& offset)
-{
-    uint32_t n = readLength(in, len, offset);
-
-    if (offset + n > len)
-        throw std::invalid_argument("Invalid number");
-
-    std::string hex;
-
-    static const char digits[] = "0123456789ABCDEF";
-
-    for (size_t i = 0; i < n; ++i)
-    {
-        hex.push_back(digits[in[offset + i] >> 4]);
-        hex.push_back(digits[in[offset + i] & 15]);
-    }
-
-    offset += n;
-
-    return BigInt(hex.empty() ? "0" : hex);
-}
-
 } // namespace
 
-// ======================================================
-// 7. Реализация методов интерфейса
-// ======================================================
+// ============================================================================
+// Реализация интерфейса bign.hpp
+// ============================================================================
 
-ECPoint::ECPoint(
-    const BigInt& x_,
-    const BigInt& y_,
-    bool inf)
+ECPoint::ECPoint(const BigInt& x_, const BigInt& y_, bool inf)
+    : x(x_), y(y_), infinite(inf)
 {
-    x = x_;
-    y = y_;
-    infinite = inf;
 }
-
-// ======================================================
-// Инициализация кривой
-// ======================================================
 
 void CurveParams::init()
 {
-    // ТЕСТОВАЯ кривая:
-    //
-    // y^2 = x^3 + 2x + 2 (mod 17)
-    //
-    // G = (5,1)
-    // q = 19
-    //
-    // Она предназначена только для демонстрации
-    // алгоритма, а не для реальной защиты данных.
+    // Стандартная эллиптическая кривая bign-curve256v1 (СТБ 34.101.45, Приложение А.1)
+    // Уровень стойкости l = 128 бит (256-битное простое поле F_p)
+    // p = 2^256 - 189
+    p = BigInt("FFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFF43");
 
-    p = BigInt("11");
-    a = BigInt("2");
-    b = BigInt("2");
+    // a = p - 3
+    a = BigInt("FFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFF40");
 
+    // b = 77CE6C1515F3A8EDD2C13AABE4D8FBBE4CF55069978B9253B22E7D6BD69C03F1
+    b = BigInt("77CE6C1515F3A8EDD2C13AABE4D8FBBE4CF55069978B9253B22E7D6BD69C03F1");
+
+    // Базовая точка G = (0, y_G), где y_G = b^((p+1)/4) mod p
     G = ECPoint(
-        BigInt("5"),
-        BigInt("1")
-    );
+        BigInt("0"),
+        BigInt("6BF7FC3CFB16D69F5CE4C9A351D6835D78913966C408F6521E29CF1804516A93"),
+        false);
 
-    q = BigInt("13");
+    // Порядок группы точек q (простое число, кофактор h = 1)
+    q = BigInt("FFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFD95C8ED60DFB4DFC7E5ABF99263D6607");
 }
-
-// ======================================================
-// PrivateKey
-// ======================================================
 
 std::vector<uint8_t> PrivateKey::to_bytes() const
 {
-    std::vector<uint8_t> result;
-
-    appendNumber(result, x);
-
-    return result;
+    // Формат СТБ 34.101.45: Int2Bin(d, 256) — 32 байта little-endian
+    return BigIntCodec::toBytesLE(x, BignUtils::SCALAR_BYTES);
 }
 
-PrivateKey PrivateKey::from_bytes(
-    const uint8_t* in,
-    size_t in_len)
+PrivateKey PrivateKey::from_bytes(const uint8_t* in, size_t in_len)
 {
-    if (!in)
-        throw std::invalid_argument("Null input");
+    if (!in || in_len != BignUtils::SCALAR_BYTES)
+        throw std::invalid_argument("Private key must be exactly 32 bytes (STB 34.101.45)");
 
-    PrivateKey result;
-
-    size_t offset = 0;
-
-    result.x = readNumber(in, in_len, offset);
-
-    if (offset != in_len)
-        throw std::invalid_argument("Invalid private key");
-
-    return result;
+    PrivateKey sk;
+    sk.x = BigIntCodec::fromBytesLE(in, in_len);
+    return sk;
 }
-
-// ======================================================
-// PublicKey
-// ======================================================
 
 std::vector<uint8_t> PublicKey::to_bytes() const
 {
-    std::vector<uint8_t> result;
+    if (Y.infinite)
+        throw std::invalid_argument("Cannot serialize point at infinity as public key");
 
-    result.push_back(Y.infinite ? 1 : 0);
+    // Формат СТБ 34.101.45: Point2Bin(Q, 512) = <Qx>_256 || <Qy>_256 (64 байта LE)
+    std::vector<uint8_t> xBytes = BigIntCodec::toBytesLE(Y.x, BignUtils::SCALAR_BYTES);
+    std::vector<uint8_t> yBytes = BigIntCodec::toBytesLE(Y.y, BignUtils::SCALAR_BYTES);
 
-    appendNumber(result, Y.x);
-    appendNumber(result, Y.y);
-
-    return result;
+    std::vector<uint8_t> out;
+    out.reserve(BignUtils::PUBLIC_KEY_BYTES);
+    out.insert(out.end(), xBytes.begin(), xBytes.end());
+    out.insert(out.end(), yBytes.begin(), yBytes.end());
+    return out;
 }
 
-PublicKey PublicKey::from_bytes(
-    const uint8_t* in,
-    size_t in_len)
+PublicKey PublicKey::from_bytes(const uint8_t* in, size_t in_len)
 {
-    if (!in || in_len < 1)
-        throw std::invalid_argument("Invalid public key");
+    if (!in || in_len != BignUtils::PUBLIC_KEY_BYTES)
+        throw std::invalid_argument("Public key must be exactly 64 bytes (STB 34.101.45)");
 
-    PublicKey result;
-
-    result.Y.infinite = in[0] != 0;
-
-    size_t offset = 1;
-
-    result.Y.x = readNumber(in, in_len, offset);
-    result.Y.y = readNumber(in, in_len, offset);
-
-    if (offset != in_len)
-        throw std::invalid_argument("Invalid public key");
-
-    return result;
+    PublicKey pk;
+    pk.Y = ECPoint(
+        BigIntCodec::fromBytesLE(in, BignUtils::SCALAR_BYTES),
+        BigIntCodec::fromBytesLE(in + BignUtils::SCALAR_BYTES, BignUtils::SCALAR_BYTES),
+        false);
+    return pk;
 }
-
-// ======================================================
-// Signature
-// ======================================================
 
 std::vector<uint8_t> Signature::to_bytes() const
 {
-    std::vector<uint8_t> result;
+    // Формат СТБ 34.101.45: S = <S0>_128 || <S1>_256 (48 байт LE)
+    std::vector<uint8_t> rBytes = BigIntCodec::toBytesLE(r, BignUtils::HASH_PART_BYTES);
+    std::vector<uint8_t> sBytes = BigIntCodec::toBytesLE(s, BignUtils::SCALAR_BYTES);
 
-    appendNumber(result, r);
-    appendNumber(result, s);
-
-    return result;
+    std::vector<uint8_t> out;
+    out.reserve(BignUtils::SIGNATURE_BYTES);
+    out.insert(out.end(), rBytes.begin(), rBytes.end());
+    out.insert(out.end(), sBytes.begin(), sBytes.end());
+    return out;
 }
 
-Signature Signature::from_bytes(
-    const uint8_t* in,
-    size_t in_len)
+Signature Signature::from_bytes(const uint8_t* in, size_t in_len)
 {
-    if (!in)
-        throw std::invalid_argument("Null input");
+    if (!in || in_len != BignUtils::SIGNATURE_BYTES)
+        throw std::invalid_argument("Signature must be exactly 48 bytes (STB 34.101.45)");
 
-    Signature result;
-
-    size_t offset = 0;
-
-    result.r = readNumber(in, in_len, offset);
-    result.s = readNumber(in, in_len, offset);
-
-    if (offset != in_len)
-        throw std::invalid_argument("Invalid signature");
-
-    return result;
+    Signature sig;
+    sig.r = BigIntCodec::fromBytesLE(in, BignUtils::HASH_PART_BYTES);
+    sig.s = BigIntCodec::fromBytesLE(
+        in + BignUtils::HASH_PART_BYTES, BignUtils::SCALAR_BYTES);
+    return sig;
 }
-
-// ======================================================
-// Генерация ключевой пары
-// ======================================================
 
 bool Bign::generate_keypair(
     const CurveParams& curve,
@@ -977,26 +298,18 @@ bool Bign::generate_keypair(
 {
     try
     {
-        Number q(curve.q);
-
-        if (q.compare(Number(2)) <= 0)
+        EllipticCurve ec(curve);
+        if (!ec.isValidCurve())
             return false;
 
-        Point G = fromECPoint(curve.G);
+        const BigInt x = BignUtils::randomScalar(curve.q);
+        const ECPoint Y = ec.multiply(curve.G, x);
 
-        if (!isOnCurve(G, curve) || G.infinity)
+        if (Y.infinite || !ec.isOnCurve(Y))
             return false;
 
-        Number x = randomScalar(q);
-
-        Point Y = pointMul(G, x, curve);
-
-        if (Y.infinity)
-            return false;
-
-        sk.x = x.toBigInt();
-        pk.Y = toECPoint(Y);
-
+        sk.x = x;
+        pk.Y = Y;
         return true;
     }
     catch (...)
@@ -1004,10 +317,6 @@ bool Bign::generate_keypair(
         return false;
     }
 }
-
-// ======================================================
-// Создание подписи
-// ======================================================
 
 bool Bign::sign(
     const CurveParams& curve,
@@ -1018,74 +327,13 @@ bool Bign::sign(
 {
     try
     {
-        if (message_len > 0 && !message)
-            return false;
-
-        Number p(curve.p);
-        Number q(curve.q);
-        Number x(sk.x);
-
-        if (x.zero() || x.compare(q) >= 0)
-            return false;
-
-        Point G = fromECPoint(curve.G);
-
-        if (!isOnCurve(G, curve))
-            return false;
-
-        for (int attempt = 0; attempt < 100; ++attempt)
-        {
-            // 1. Генерируем случайное k.
-
-            Number k = randomScalar(q);
-
-            // 2. R = k * G.
-
-            Point R = pointMul(G, k, curve);
-
-            if (R.infinity)
-                continue;
-
-            // 3. r = h(m, R).
-
-            auto hash = hashMessagePoint(
-                message,
-                message_len,
-                R,
-                curve
-            );
-
-            Number r = hashToNumber(hash, q);
-
-            if (r.zero())
-                continue;
-
-            // 4. s = (k + x*r) mod q.
-
-            Number xr = mulMod(x, r, q);
-
-            Number s = addMod(k, xr, q);
-
-            if (s.zero())
-                continue;
-
-            sig.r = r.toBigInt();
-            sig.s = s.toBigInt();
-
-            return true;
-        }
-
-        return false;
+        return signCore(curve, sk, message, message_len, nullptr, sig, nullptr);
     }
     catch (...)
     {
         return false;
     }
 }
-
-// ======================================================
-// Проверка подписи
-// ======================================================
 
 bool Bign::verify(
     const CurveParams& curve,
@@ -1096,58 +344,208 @@ bool Bign::verify(
 {
     try
     {
-        if (message_len > 0 && !message)
+        return verifyCore(curve, pk, message, message_len, sig, nullptr);
+    }
+    catch (...)
+    {
+        return false;
+    }
+}
+
+// ============================================================================
+// Реализация вспомогательных функций BignUtils
+// ============================================================================
+
+std::vector<uint8_t> BignUtils::randomBytes(size_t count)
+{
+    std::vector<uint8_t> out(count, 0);
+    if (count == 0)
+        return out;
+
+    bool urandomOk = false;
+    std::ifstream urandom("/dev/urandom", std::ios::binary);
+    if (urandom)
+    {
+        urandom.read(
+            reinterpret_cast<char*>(out.data()),
+            static_cast<std::streamsize>(count));
+        urandomOk = (static_cast<size_t>(urandom.gcount()) == count);
+    }
+
+    // Примешиваем энтропию из std::random_device (и используем как резервный источник)
+    std::random_device rd;
+    for (size_t i = 0; i < count; i += 4)
+    {
+        const uint32_t word = rd();
+        for (size_t b = 0; b < 4 && (i + b) < count; ++b)
+        {
+            const uint8_t rdByte = static_cast<uint8_t>((word >> (8 * b)) & 0xFFU);
+            out[i + b] = urandomOk
+                ? static_cast<uint8_t>(out[i + b] ^ rdByte)
+                : rdByte;
+        }
+    }
+
+    return out;
+}
+
+BigInt BignUtils::randomScalar(const BigInt& q)
+{
+    if (q.cmp(BigInt::fromU64(2)) <= 0)
+        throw std::invalid_argument("Group order q must be greater than 2");
+
+    const size_t bits = BigIntCodec::bitLength(q);
+    const size_t byteLen = (bits + 7) / 8;
+    const unsigned extraBits = static_cast<unsigned>(byteLen * 8 - bits);
+    const uint8_t topMask = static_cast<uint8_t>(0xFFU >> extraBits);
+
+    // Метод отклонения (rejection sampling) для строго равномерного распределения на [1, q - 1]
+    while (true)
+    {
+        std::vector<uint8_t> buf = randomBytes(byteLen);
+        buf.back() &= topMask;
+
+        const BigInt candidate = BigIntCodec::fromBytesLE(buf);
+        if (!BigIntCodec::isZero(candidate) && candidate.cmp(q) < 0)
+            return candidate;
+    }
+}
+
+BigInt BignUtils::generateEphemeralK(
+    const CurveParams& curve,
+    const PrivateKey& sk,
+    const std::vector<uint8_t>& messageHash,
+    const std::vector<uint8_t>& extraEntropy,
+    std::vector<uint8_t>* thetaOut)
+{
+    if (messageHash.size() != BeltHash::HASH_SIZE)
+        throw std::invalid_argument("Message hash must be 32 bytes for bign-genk");
+
+    if (BigIntCodec::isZero(sk.x) || sk.x.cmp(curve.q) >= 0)
+        throw std::invalid_argument("Invalid private key for bign-genk");
+
+    // Шаг 1: theta = belt-hash(OID(belt-hash) || <d>_256 || t)
+    const std::vector<uint8_t> dBytes = BigIntCodec::toBytesLE(sk.x, SCALAR_BYTES);
+
+    BeltHash hasher;
+    hasher.update(BeltHash::OID_DER.data(), BeltHash::OID_DER.size());
+    hasher.update(dBytes);
+    if (!extraEntropy.empty())
+        hasher.update(extraEntropy);
+
+    const std::vector<uint8_t> theta = hasher.finalize();
+    if (thetaOut != nullptr)
+        *thetaOut = theta;
+
+    // Шаг 2: r = r1 || r2 = H (для l = 128 число 128-битных блоков n = 2)
+    BeltCipher cipher(theta.data());
+    std::array<uint8_t, 32> r{};
+    std::copy(messageHash.begin(), messageHash.end(), r.begin());
+
+    uint64_t counter = 1;
+    while (true)
+    {
+        // Шаг 3: 2n = 4 раунда преобразования на базе belt-block
+        for (int round = 0; round < 4; ++round)
+        {
+            std::array<uint8_t, 16> s{};
+            std::copy(r.begin(), r.begin() + 16, s.begin());
+
+            std::array<uint8_t, 16> enc{};
+            cipher.encryptBlock(s.data(), enc.data());
+
+            for (size_t j = 0; j < 16; ++j)
+                r[j] = static_cast<uint8_t>(r[16 + j] ^ enc[j]);
+
+            for (size_t j = 0; j < 8; ++j)
+                r[j] = static_cast<uint8_t>(r[j] ^ static_cast<uint8_t>((counter >> (8 * j)) & 0xFFU));
+
+            std::copy(s.begin(), s.end(), r.begin() + 16);
+            ++counter;
+        }
+
+        const BigInt k = BigIntCodec::fromBytesLE(r.data(), r.size());
+        if (!BigIntCodec::isZero(k) && k.cmp(curve.q) < 0)
+            return k;
+    }
+}
+
+bool BignUtils::signWithTrace(
+    const CurveParams& curve,
+    const PrivateKey& sk,
+    const uint8_t* message,
+    size_t message_len,
+    Signature& sig,
+    BignSignTrace& trace)
+{
+    try
+    {
+        return signCore(curve, sk, message, message_len, nullptr, sig, &trace);
+    }
+    catch (...)
+    {
+        return false;
+    }
+}
+
+bool BignUtils::signWithNonce(
+    const CurveParams& curve,
+    const PrivateKey& sk,
+    const uint8_t* message,
+    size_t message_len,
+    const BigInt& fixedK,
+    Signature& sig,
+    BignSignTrace* trace)
+{
+    try
+    {
+        return signCore(curve, sk, message, message_len, &fixedK, sig, trace);
+    }
+    catch (...)
+    {
+        return false;
+    }
+}
+
+bool BignUtils::verifyWithTrace(
+    const CurveParams& curve,
+    const PublicKey& pk,
+    const uint8_t* message,
+    size_t message_len,
+    const Signature& sig,
+    BignVerifyTrace& trace)
+{
+    try
+    {
+        return verifyCore(curve, pk, message, message_len, sig, &trace);
+    }
+    catch (...)
+    {
+        return false;
+    }
+}
+
+bool BignUtils::validateKeypair(
+    const CurveParams& curve,
+    const PrivateKey& sk,
+    const PublicKey& pk)
+{
+    try
+    {
+        EllipticCurve ec(curve);
+        if (!ec.isValidCurve())
             return false;
 
-        Number p(curve.p);
-        Number q(curve.q);
-
-        Number r(sig.r);
-        Number s(sig.s);
-
-        // Проверяем допустимость компонентов подписи.
-
-        if (r.zero() || r.compare(q) >= 0)
+        if (BigIntCodec::isZero(sk.x) || sk.x.cmp(curve.q) >= 0)
             return false;
 
-        if (s.zero() || s.compare(q) >= 0)
+        if (pk.Y.infinite || !ec.isOnCurve(pk.Y))
             return false;
 
-        Point G = fromECPoint(curve.G);
-        Point Y = fromECPoint(pk.Y);
-
-        if (G.infinity || Y.infinity)
-            return false;
-
-        if (!isOnCurve(G, curve) || !isOnCurve(Y, curve))
-            return false;
-
-        // 1. R' = s*G - r*Y.
-
-        Point sG = pointMul(G, s, curve);
-        Point rY = pointMul(Y, r, curve);
-
-        Point minusRY = pointNeg(rY, curve);
-
-        Point R = pointAdd(sG, minusRY, curve);
-
-        if (R.infinity)
-            return false;
-
-        // 2. r' = h(m, R').
-
-        auto hash = hashMessagePoint(
-            message,
-            message_len,
-            R,
-            curve
-        );
-
-        Number r2 = hashToNumber(hash, q);
-
-        // 3. Проверяем r' == r.
-
-        return r2.compare(r) == 0;
+        const ECPoint expected = ec.multiply(curve.G, sk.x);
+        return !expected.infinite &&
+               expected.x == pk.Y.x &&
+               expected.y == pk.Y.y;
     }
     catch (...)
     {
